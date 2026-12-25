@@ -1,0 +1,9 @@
+planner: openai/gpt-oss-20b
+intents: 1/1
+task success: 1/1
+constraint violations: 0
+ai call failures: 0
+avg tool calls: 8.0
+avg latency: 3.13s
+total cost (USD): 0.0000
+trace log: eval_trace_13.jsonl

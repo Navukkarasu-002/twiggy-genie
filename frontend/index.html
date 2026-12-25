@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Twiggy Genie</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/htm@3.1.1/dist/htm.js"></script>
+<script src="./config.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@700;800&family=DM+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>body{font-family:'DM Sans',sans-serif;background:#fff;color:#22160f}h1,h2,h3{font-family:'Bricolage Grotesque',sans-serif}
+.btn{background:#f26a1b;color:#fff;font-weight:600;border-radius:999px;padding:.55rem 1.2rem}.btn:disabled{opacity:.4}
+.field{border:1px solid #e5d8cf;border-radius:12px;padding:.55rem .8rem;width:100%;color:#22160f;background:#fff}</style></head>
+<body><div id="root"></div><script>
+const API=((window.__TWIGGY_CONFIG__&&window.__TWIGGY_CONFIG__.API_BASE_URL)||('http://'+(location.hostname||'localhost')+':8000')).replace(/\/+$/,'');
+const html=htm.bind(React.createElement),{useState,useEffect}=React;
+const CATS=[['Biryani','🍛'],['Dosa','🥞'],['Paneer','🧀'],['Chicken','🍗'],['South Indian','🥥'],['North Indian','🫓'],['Chinese','🥡'],['Desserts','🍮']];
+const icon=n=>/biryani|rice|khichdi/i.test(n)?'🍛':/dosa|paratha/i.test(n)?'🥞':/chicken|mutton/i.test(n)?'🍗':/fish|prawn|crab/i.test(n)?'🦐':/jamun|brownie|custard|rasmalai|chikki|dessert/i.test(n)?'🍮':/noodle|chinese/i.test(n)?'🥡':/salad/i.test(n)?'🥗':'🍲';
+const linkify=t=>String(t||'').split(/(https?:\/\/[^\s)]+)/g).map((part,i)=>/^https?:\/\//.test(part)?html`<a key=${i} href=${part} target="_blank" rel="noopener" className="underline text-orange-700 font-semibold">${part}</a>`:part);
+const Tile=({n,c=''})=>html`<div aria-hidden="true" className=${'grid place-items-center rounded-2xl bg-orange-100 '+c}>${icon(n)}</div>`;
+const STAGES=[['PLACED','Order placed'],['ACCEPTED','Restaurant accepted'],['PREPARING','Preparing food'],['OUT_FOR_DELIVERY','Out for delivery'],['DELIVERED','Delivered']];
+
+function App(){
+ const [token,setToken]=useState(()=>localStorage.getItem('twiggy_token')||null),[me,setMe]=useState(null),[city,setCity]=useState('Chennai'),[page,setPage]=useState({n:'home'});
+ const [list,setList]=useState(null),[menu,setMenu]=useState(null),[matchedDishes,setMatchedDishes]=useState([]),[cart,setCart]=useState({items:[],total:0}),[orders,setOrders]=useState([]);
+ const [q,setQ]=useState(''),[f,setF]=useState({veg:false,top:false,price:'',eta:'',cuisine:''}),[err,setErr]=useState(''),[panel,setPanel]=useState(''),[preview,setPreview]=useState(null);
+ const [msgs,setMsgs]=useState([{r:'genie',t:'Hey! What are you craving today? Tell me your budget, food preferences and I’ll find the perfect meal for you!'}]),[text,setText]=useState(''),[busy,setBusy]=useState(false),[llmMode,setLlmMode]=useState('');
+ const [tracked,setTracked]=useState({});
+ const saveToken=t=>{if(t)localStorage.setItem('twiggy_token',t);else localStorage.removeItem('twiggy_token');setToken(t)};
+ async function api(url,body,method){
+  const opts={method:method||(body!==undefined?'POST':'GET'),headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})}};
+  if(body!==undefined&&body!==null)opts.body=JSON.stringify(body);
+  const r=await fetch(API+url,opts);
+  const ct=r.headers.get('content-type')||'';
+  const d=ct.includes('application/json')?await r.json():{detail:await r.text()};
+  if(!r.ok){
+   if(r.status===401&&token){saveToken(null);setMe(null);setCart({items:[],total:0});setOrders([])}
+   throw new Error(typeof d.detail==='string'?d.detail:'Check the details and try again');
+  }
+  return d}
+ const guard=fn=>async(...a)=>{setErr('');try{await fn(...a)}catch(e){setErr(e.message)}};
+ const refresh=guard(async()=>{if(token){const [c,o]=await Promise.all([api('/cart'),api('/orders')]);setCart(c);setOrders(o)}});
+ useEffect(()=>{api('/health').then(h=>setLlmMode(h.llm_mode||'')).catch(()=>{})},[]);
+ useEffect(()=>{setList(null);guard(async()=>{const qs=new URLSearchParams({city});if(f.veg)qs.set('pure_veg','true');if(f.top)qs.set('min_rating','4');if(f.price)qs.set('max_price_for_two',f.price);if(f.eta)qs.set('max_eta',f.eta);if(f.cuisine)qs.set('cuisine',f.cuisine);setList(await api('/restaurants?'+qs.toString()))})()},[city,token,f.veg,f.top,f.price,f.eta,f.cuisine]);
+ useEffect(()=>{const term=q.trim();if(term.length<2){setMatchedDishes([]);return}const t=setTimeout(()=>{const qs=new URLSearchParams({q:term,city,limit:'12'});if(f.veg)qs.set('veg_only','true');if(f.eta)qs.set('max_eta',f.eta);if(f.cuisine)qs.set('cuisine',f.cuisine);api('/dishes?'+qs.toString()).then(setMatchedDishes).catch(()=>setMatchedDishes([]))},220);return()=>clearTimeout(t)},[q,city,token,f.veg,f.eta,f.cuisine]);
+ useEffect(()=>{if(token){guard(async()=>{const m=await api('/api/me');setMe(m);setCity(m.city)})();refresh()}},[token]);
+ useEffect(()=>{if(page.n!=='orders')return;refresh()},[page.n,token]);
+ useEffect(()=>{
+  if(page.n!=='orders'||!token||!orders.length)return;
+  const sources=[];
+  orders.forEach(o=>{
+   const cur=(tracked[o.order_id]&&tracked[o.order_id].status)||o.status;
+   if(cur==='DELIVERED'||cur==='CANCELLED')return;
+   const es=new EventSource(`${API}/orders/${o.order_id}/events?token=${encodeURIComponent(token)}`);
+   es.addEventListener('order',ev=>{
+    try{const tr=JSON.parse(ev.data);setTracked(prev=>({...prev,[o.order_id]:tr}));if(tr.status==='DELIVERED'||tr.status==='CANCELLED')es.close()}catch(_){}
+   });
+   es.onerror=()=>es.close();
+   sources.push(es);
+  });
+  return()=>sources.forEach(es=>es.close());
+ },[page.n,token,orders.map(o=>o.order_id+':'+o.status).join(',')]);
+ const open=guard(async id=>{setMenu(null);setPage({n:'menu',id});window.scrollTo(0,0);setMenu(await api(`/restaurants/${encodeURIComponent(id)}/menu?city=${encodeURIComponent(city)}`))});
+ const set=guard(async(dish_id,quantity,set_quantity=true)=>{if(!token)return setPanel('auth');setPreview(null);setCart(await api('/cart/add',{dish_id,quantity,set_quantity}))});
+ const review=guard(async big=>{setPreview(await api('/orders/preview',{confirm_large:!!big},'POST'));setPanel('checkout')});
+ const place=guard(async()=>{await api('/orders/confirm',{confirmation_id:preview.confirmation_id},'POST');setPanel('');setPreview(null);setPage({n:'orders'});await refresh()});
+ const trackOne=guard(async id=>{const tr=await api(`/orders/${id}/track`);setTracked(prev=>({...prev,[id]:tr}))});
+ const ask=async t=>{t=t.trim();if(!t||busy)return;if(!token)return setPanel('auth');setText('');const idx=Date.now();setMsgs(m=>[...m,{r:'you',t},{r:'genie',t:'',tools:[],status:'Starting…',id:idx}]);setBusy(true);
+  const patch=fn=>setMsgs(m=>m.map(x=>x.id===idx?fn(x):x));
+  try{
+   const r=await fetch(API+'/api/chat/stream',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({message:t})});
+   if(!r.ok){
+    if(r.status===401){saveToken(null);setMe(null);setCart({items:[],total:0});setOrders([])}
+    const d=await r.json().catch(()=>({}));throw new Error(typeof d.detail==='string'?d.detail:'Check the details and try again');
+   }
+   const reader=r.body.getReader(),dec=new TextDecoder();let buf='';
+   while(true){
+    const {done,value}=await reader.read();if(done)break;
+    buf+=dec.decode(value,{stream:true});
+    const frames=buf.split('\n\n');buf=frames.pop()||'';
+    for(const frame of frames){
+     let ev='message',data='';
+     for(const line of frame.split('\n')){if(line.startsWith('event:'))ev=line.slice(6).trim();else if(line.startsWith('data:'))data+=line.slice(5).trim()}
+     if(!data)continue;
+     const payload=JSON.parse(data);
+     if(ev==='status'){if(payload.mode)setLlmMode(payload.mode);patch(x=>({...x,status:payload.message}))}
+     else if(ev==='tool')patch(x=>({...x,tools:[...(x.tools||[]),payload]}));
+     else if(ev==='token')patch(x=>({...x,status:'',t:(x.t+payload.text).replace(/\*\*/g,'')}));
+     else if(ev==='done'){if(payload.mode)setLlmMode(payload.mode);patch(x=>({...x,status:'',t:payload.reply.replace(/\*\*/g,''),tools:payload.tools}))}
+     else if(ev==='error')patch(x=>({...x,status:'',t:payload.message||'Stream error'}));
+    }
+   }
+   await refresh();
+  }catch(e){patch(x=>({...x,status:'',t:e.message}))}
+  setBusy(false)};
+ const auth=guard(async e=>{e.preventDefault();const v=Object.fromEntries(new FormData(e.target));
+  const body={email:v.email,password:v.password};
+  if(panel==='signup')body.profile={diet:v.diet,city:v.city,address:v.address,budget:+v.budget||500,allergens:(v.allergens||'').split(',')};
+  const d=await api(panel==='signup'?'/auth/signup':'/auth/login',body);saveToken(d.token);setPanel('')});
+ const logout=()=>{saveToken(null);setMe(null);setCart({items:[],total:0});setOrders([]);setTracked({});setPage({n:'home'})};
+
+ const count=cart.items.reduce((a,i)=>a+i.quantity,0), s=q.toLowerCase();
+ const shown=(list||[]).filter(r=>!s||[r.name,r.cuisine,...r.dishes].join(' ').toLowerCase().includes(s));
+ const cuisines=[...new Set((list||[]).map(r=>r.cuisine))].sort();
+ const chip=(k,label)=>html`<button aria-pressed=${f[k]} onClick=${()=>setF({...f,[k]:!f[k]})} className=${'rounded-full border px-4 py-2 '+(f[k]?'bg-orange-600 text-white':'')}>${label}</button>`;
+ const pick=(k,label,opts)=>html`<select aria-label=${label} className="rounded-full border px-4 py-2 bg-white" value=${f[k]} onChange=${e=>setF({...f,[k]:e.target.value})}><option value="">${label}</option>${opts.map(([v,t])=>html`<option key=${v} value=${v}>${t}</option>`)}</select>`;
+ const items=rows=>rows.map(i=>html`<li key=${i.dish_id} className="flex gap-3 py-3 border-b"><${Tile} n=${i.name} c="w-14 h-14 text-2xl shrink-0"/><div className="flex-1"><b>${i.name}</b><div>₹${i.price} × ${i.quantity} = ₹${i.line_total}</div>
+  ${panel==='cart'&&html`<div className="flex gap-4 items-center mt-1"><button aria-label="Decrease" onClick=${()=>set(i.dish_id,i.quantity-1)}>➖</button>${i.quantity}<button aria-label="Increase" onClick=${()=>set(i.dish_id,i.quantity+1)}>➕</button><button className="underline ml-auto" onClick=${()=>set(i.dish_id,0)}>Remove</button></div>`}</div></li>`);
+
+ return html`<div>
+ <nav className="sticky top-0 z-20 bg-white border-b flex flex-wrap items-center gap-3 px-4 py-3">
+  <button onClick=${()=>setPage({n:'home'})}><h1 className="text-2xl text-orange-600">Twiggy Genie</h1></button>
+  <select aria-label="Location" disabled=${!!token} value=${city} onChange=${e=>{setCity(e.target.value);setPage({n:'home'})}} className="bg-white">${['Chennai','Bengaluru','Mumbai','Delhi','Hyderabad','Pune'].map(c=>html`<option key=${c}>${c}</option>`)}</select>
+  <input className="field flex-1 min-w-[12rem]" placeholder="Search restaurants, dishes..." value=${q} onChange=${e=>{setQ(e.target.value);setPage({n:'home'})}}/>
+  ${token?html`<button onClick=${()=>setPage({n:'orders'})}>My orders</button><button onClick=${logout}>Log out</button>`:html`<button onClick=${()=>setPanel('auth')}>Log in / Sign up</button>`}
+  <button className="btn" onClick=${()=>token?setPanel('cart'):setPanel('auth')}>Cart ${count}</button>
+ </nav>
+ ${err&&html`<p role="alert" className="fixed bottom-4 left-4 z-50 bg-red-700 text-white rounded-xl p-3 max-w-xs" onClick=${()=>setErr('')}>${err} ✕</p>`}
+ <main className="max-w-6xl mx-auto p-4 pb-28">
+ ${page.n==='home'&&html`<div>
+  <header className="rounded-3xl text-white p-8 md:p-14 flex items-center justify-between gap-4" style=${{background:'#22160f'}}><div><h2 className="text-4xl md:text-6xl">Good food, great mood!</h2><p className="my-4 text-lg">Discover delicious food with your AI food assistant.</p><button className="btn" onClick=${()=>setPanel('chat')}>Ask Genie</button></div><div aria-hidden="true" className="text-7xl md:text-9xl">🍛<span className="hidden md:inline">🥞</span></div></header>
+  <div className="flex gap-3 overflow-x-auto py-5">${CATS.map(([n,e])=>html`<button key=${n} onClick=${()=>setQ(q===n?'':n)} className=${'shrink-0 w-28 rounded-2xl p-3 '+(q===n?'bg-orange-300':'bg-orange-50')}><div className="text-4xl">${e}</div>${n}</button>`)}</div>
+  <div className="flex flex-wrap gap-2 mb-5">${chip('veg','Pure veg')}${chip('top','Rating 4+')}${pick('price','Price for two',[[400,'Up to ₹400'],[500,'Up to ₹500'],[700,'Up to ₹700']])}${pick('eta','Delivery time',[[20,'20 min'],[30,'30 min'],[45,'45 min']])}${pick('cuisine','Cuisine',cuisines.map(c=>[c,c]))}</div>
+  ${q.trim().length>=2&&matchedDishes.length>0&&html`<section className="mb-8"><h2 className="text-2xl mb-3">Matching dishes</h2><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">${matchedDishes.map(d=>html`<div key=${d.id} className="flex gap-3 border rounded-2xl p-3"><${Tile} n=${d.name} c="w-16 h-16 text-3xl shrink-0"/><div className="flex-1 min-w-0"><b className="block truncate">${d.veg_type==='veg'?'🟢':d.veg_type==='egg'?'🟡':'🔴'} ${d.name}</b><p className="text-sm text-gray-600 truncate">${d.restaurant_name}</p><div className="flex items-center justify-between mt-1"><span className="text-sm">₹${d.price} · ${d.eta_minutes}m</span><button className="btn py-1 px-3 text-sm" onClick=${()=>set(d.id,1,false)}>Add</button></div></div></div>`)}</div></section>`}
+  <h2 className="text-2xl mb-3">Restaurants in ${city}</h2>
+  ${!list?html`<p>Loading restaurants…</p>`:!shown.length?html`<p>No restaurants match. Clear the search or a filter.</p>`:html`<div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">${shown.map(r=>html`<button key=${r.id} onClick=${()=>open(r.id)} className=${'text-left rounded-3xl border p-3 hover:shadow-lg transition '+(r.is_open?'':'opacity-50')}><${Tile} n=${(r.dishes[0]||'')+' '+r.cuisine} c="h-36 text-6xl"/><h3 className="text-xl mt-2">${r.name}</h3><p>★ ${r.rating}, ${r.eta} min, ${r.cuisine}</p><p>₹${r.for_two} for two. <b className=${r.is_open?'text-green-700':'text-red-700'}>${r.is_open?'Open':'Closed'}</b></p></button>`)}</div>`}</div>`}
+ ${page.n==='menu'&&(!menu?html`<p>Loading menu…</p>`:html`<div><button className="underline" onClick=${()=>setPage({n:'home'})}>Back to restaurants</button><h2 className="text-3xl mt-2">${menu.name}</h2><p>${menu.is_open?'Open now':'Closed, not taking orders'}. Showing dishes that fit your profile.</p>
+  <ul className="grid md:grid-cols-2 gap-4 mt-4">${menu.dishes.map(d=>html`<li key=${d.id} className="flex gap-3 border rounded-2xl p-3"><${Tile} n=${d.name} c="w-24 h-24 text-4xl shrink-0"/><div className="flex-1"><h3>${d.veg_type==='veg'?'🟢':d.veg_type==='egg'?'🟡':'🔴'} ${d.name}</h3><p>₹${d.price}, ★ ${d.rating}, ${d.eta_minutes} min</p><p className="text-sm">Spice ${d.spice_level}/5. Allergens: ${d.allergens.join(', ')||'none listed'}</p><button className="btn mt-2" disabled=${!menu.is_open} onClick=${()=>set(d.id,1,false)}>Add to cart</button></div></li>`)}</ul></div>`)}
+ ${page.n==='orders'&&html`<div><h2 className="text-3xl mb-3">My orders</h2>${!orders.length&&html`<p>No orders yet. Pick a restaurant to start.</p>`}${orders.map(o=>{const live=tracked[o.order_id]||o;const at=STAGES.findIndex(x=>x[0]===live.status);const events=live.tracking||o.tracking||[];return html`<section key=${o.order_id} className="border rounded-3xl p-4 mb-4"><h3 className="text-xl">Order #${o.order_id}, ${o.restaurant}</h3><p>${o.items.map(i=>i.quantity+' × '+i.name).join(', ')}. ₹${o.total}. ${live.status==='CANCELLED'?'Cancelled':live.status==='DELIVERED'?'Delivered':'About '+(o.eta||o.eta_minutes)+' min'}</p>
+  ${at>=0&&html`<ol className="grid grid-cols-5 gap-1 mt-3 text-xs">${STAGES.map(([k,l],i)=>html`<li key=${k} className=${'border-t-8 pt-1 '+(i<=at?'border-orange-600 font-semibold':'border-orange-100')}>${l}</li>`)}</ol>`}
+  <div className="flex gap-4 mt-2 text-sm"><button className="underline" onClick=${()=>trackOne(o.order_id)}>Refresh tracking</button>${at>=0&&at<2&&html`<button className="underline text-red-700" onClick=${guard(async()=>{await api(`/orders/${o.order_id}/cancel`,null,'POST');await refresh();await trackOne(o.order_id)})}>Cancel order</button>`}</div>
+  ${events.length>0&&html`<details className="text-xs mt-2"><summary className="cursor-pointer">Tracking history (${events.length})</summary><ul className="mt-1 space-y-1">${events.map((ev,idx)=>html`<li key=${idx}><b>${ev.status}</b> — ${ev.note}</li>`)}</ul></details>`}</section>`})}</div>`}
+ </main>
+ <footer className="text-white p-8 pb-24 text-center" style=${{background:'#22160f'}}><h3 className="text-xl">About Twiggy Genie</h3><p>A student demo of AI food ordering backed by PostgreSQL + FastAPI + MCP. No real food is delivered and no payment is taken.</p></footer>
+ <button className="btn fixed bottom-4 right-4 z-30 shadow-xl" onClick=${()=>setPanel(panel==='chat'?'':'chat')}>🍔 Genie</button>
+ ${panel&&html`<aside className="fixed inset-y-0 right-0 z-40 w-full sm:w-[26rem] bg-white shadow-2xl flex flex-col p-4 overflow-y-auto">
+  <button aria-label="Close" className="self-end text-2xl" onClick=${()=>setPanel('')}>✕</button>
+  ${(panel==='auth'||panel==='signup')&&html`<form onSubmit=${auth} className="space-y-3"><h2 className="text-2xl">${panel==='signup'?'Sign up':'Log in'}</h2><input required name="email" type="email" placeholder="Email" className="field"/><input required name="password" type="password" placeholder="Password" className="field"/>
+   ${panel==='signup'&&html`<div className="space-y-3"><select name="diet" className="field">${['veg','jain','eggetarian','nonveg'].map(x=>html`<option key=${x}>${x}</option>`)}</select><select name="city" defaultValue=${city} className="field">${['Chennai','Bengaluru','Mumbai','Delhi','Hyderabad','Pune'].map(x=>html`<option key=${x}>${x}</option>`)}</select><input name="allergens" placeholder="Allergies, e.g. peanut, dairy" className="field"/><input name="address" placeholder="Delivery address" className="field"/><input name="budget" type="number" placeholder="Usual budget (₹500)" className="field"/></div>`}
+   <button className="btn w-full">${panel==='signup'?'Sign up':'Log in'}</button><button type="button" className="underline" onClick=${()=>setPanel(panel==='signup'?'auth':'signup')}>${panel==='signup'?'I have an account':'Create an account'}</button></form>`}
+  ${panel==='cart'&&html`<div><h2 className="text-2xl">Your cart</h2>${!cart.items.length?html`<p>Your cart is empty. Add a dish from a menu.</p>`:html`<div><ul>${items(cart.items)}</ul><p className="text-xl my-3"><b>Total ₹${cart.total}</b></p><button className="btn w-full" onClick=${()=>review()}>Proceed to checkout</button></div>`}</div>`}
+  ${panel==='checkout'&&preview&&html`<div><h2 className="text-2xl">Check your order</h2><ul>${items(preview.items)}</ul><p className="my-2"><b>Total ₹${preview.total}</b></p><p>Deliver to: ${me?.address||'No address saved'}, ${me?.city}</p><p>Payment: cash on delivery</p>${preview.over_budget&&html`<p className="text-red-700">This is above your usual budget.</p>`}
+   ${preview.needs_large_confirmation?html`<div><p className="my-3">This order is above ₹2,000. Do you want this much?</p><button className="btn w-full" onClick=${()=>review(true)}>Yes, continue</button></div>`:html`<div className="space-y-2 mt-3"><a href="./approve.html" target="_blank" rel="noopener" className="block text-center border border-orange-400 text-orange-700 font-semibold rounded-full py-2 px-4">Open approval page (if required)</a><button className="btn w-full" onClick=${place}>Place order</button></div>`}</div>`}
+  ${panel==='chat'&&html`<div className="flex flex-col flex-1 min-h-0"><h2 className="text-2xl">Hi! I’m Genie 🍔</h2><p className="text-xs text-gray-500 mt-1">${llmMode==='llm'?'Planner: LLM API connected':'Planner: Offline rule-based MCP planner (no LLM API key configured)'}</p><div className="flex-1 overflow-y-auto space-y-2 my-3">${msgs.map((m,i)=>html`<div key=${m.id||i} className=${'rounded-2xl p-3 whitespace-pre-wrap '+(m.r==='you'?'bg-orange-600 text-white ml-8':'bg-orange-50 mr-8')}>${m.t?linkify(m.t):(m.status?html`<span className="text-gray-500 text-sm">${m.status}</span>`:'')}${m.tools&&m.tools.length>0&&html`<details className="text-xs mt-2"><summary>Tool calls (${m.tools.length})</summary>${m.tools.map((t,j)=>html`<div key=${j}>${t.ok?'✓':'✗'} ${t.tool} ${JSON.stringify(t.args)}</div>`)}</details>`}</div>`)}${busy&&html`<p className="text-xs text-gray-400">Streaming…</p>`}</div>
+   <div className="flex flex-wrap gap-1 mb-2">${['Find spicy vegetarian food under ₹300','Show me biryani near me','Find food delivered within 30 minutes'].map(p=>html`<button key=${p} className="border rounded-full px-3 py-1 text-sm" onClick=${()=>ask(p)}>${p}</button>`)}</div>
+   <form className="flex gap-2" onSubmit=${e=>{e.preventDefault();ask(text)}}><input className="field" aria-label="Message Genie" placeholder="What are you craving?" value=${text} onChange=${e=>setText(e.target.value)}/><button className="btn" disabled=${busy}>Send</button></form></div>`}
+ </aside>`}
+ </div>`}
+ReactDOM.createRoot(document.getElementById('root')).render(html`<${App}/>`);
+</script></body></html>
