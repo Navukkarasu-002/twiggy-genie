@@ -289,6 +289,65 @@ _ORDINAL_WORDS = {
     "last": -1,
 }
 
+_QTY_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+
+_ORDER_PLACED_BLOCKED_MSG = (
+    "No order has been placed. I can only confirm an order after you reply yes "
+    "to a valid preview and complete any required approval."
+)
+
+_ORDER_PLACED_NEGATION_RE = re.compile(
+    r"\b(?:not|n't|never|no order|nothing was ordered|cannot|can't|won't|wouldn't|"
+    r"haven't|hasn't|couldn't|unable to|failed to|before|once you|after you|"
+    r"when you|until you|only after|would you like|shall i|should i|want me to|ready to)\b",
+    re.I,
+)
+
+_ORDER_PLACED_CLAIM_RE = re.compile(
+    r"\border\s*(?:#\d+\s*)?(?:has been|was|is|is now|successfully)\s*"
+    r"(?:placed|confirmed|submitted|completed|booked)\b"
+    r"|\border\s+(?:placed|confirmed|submitted)\b"
+    r"|\b(?:i've|i have|we've|we have|just)\s+(?:successfully\s+)?"
+    r"(?:placed|confirmed|submitted)\s+(?:your|the)\s+order\b"
+    r"|\bplaced\s+(?:your|the)\s+order\b"
+    r"|\byour\s+order\s+is\s+(?:confirmed|placed|set|complete|on its way)\b",
+    re.I,
+)
+
+
+def _claims_order_placed(text: str) -> bool:
+    """Return True if a model reply claims an order was placed or confirmed."""
+    if not text:
+        return False
+    for clause in re.split(r"[.!?\n;]+", text):
+        c = clause.strip()
+        if not c:
+            continue
+        if _ORDER_PLACED_NEGATION_RE.search(c):
+            continue
+        if _ORDER_PLACED_CLAIM_RE.search(c):
+            return True
+    return False
+
+
+def _parse_make_it_qty(text: str) -> int | None:
+    """Parse quantity-change commands like 'make it two' or 'make it 3'."""
+    t = text.lower().strip()
+    if re.search(r"\b(swap|switch|replace|instead|spicy|less spicy|mild|veg|jain)\b", t):
+        return None
+    m = re.search(
+        r"\bmake\s+(?:it|that|them|quantity|qty)\s+"
+        r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
+        t,
+    )
+    if not m:
+        return None
+    raw = m.group(1)
+    return int(raw) if raw.isdigit() else _QTY_WORDS[raw]
+
 
 def _parse_ordinal_add(text: str) -> tuple[int, int] | None:
     """Parse requests like 'add the first one' or 'order 2 of the second'. Returns (index, qty) or None."""
@@ -476,9 +535,14 @@ async def _call_emit(s: ClientSession, trace: list, emit, tool: str, /, **args):
     return data
 
 
-def show(p: dict) -> str:
+def show(p: dict, budget_limit: int | None = None) -> str:
     lines = [f"- {i['quantity']} x {i['name']} ({i['restaurant']}): ₹{i['line_total']}" for i in p["items"]]
-    note = "\n\nThis is above your usual budget." if p["over_budget"] else ""
+    warnings: list[str] = []
+    if p.get("over_budget"):
+        warnings.append("Warning: This is above your usual budget.")
+    elif budget_limit is not None and p["total"] > budget_limit:
+        warnings.append(f"Warning: ₹{p['total']} is above your budget of ₹{budget_limit}.")
+    note = ("\n\n" + "\n".join(warnings)) if warnings else ""
     ask = (
         "This total is above ₹2,000. Do you really want this much? Reply **yes** or **no**."
         if p["needs_large_confirmation"]
@@ -1014,6 +1078,9 @@ async def llm(
                         for w in ("restaurant", "closed", "allergen", "diet", "quantity", "cancel", "find", "deliver")
                     ):
                         return friendly
+                did_track = any(t.get("tool") == "track_order" and t.get("ok") for t in trace)
+                if not did_track and _claims_order_placed(content):
+                    return _ORDER_PLACED_BLOCKED_MSG
                 return content
             for c in clean_m["tool_calls"]:
                 tname = c["function"]["name"]
@@ -1102,6 +1169,7 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
 
     yield "status", {"message": "Connecting to MCP…", "mode": mode}
     async with session(url, token) as s:
+        chat_budget = stated_constraints(history).get("price_total")
         pending_replace = state.pop("pending_replace", None)
         pending = state.pop("pending", None)
         if pending_replace and YES.match(text):
@@ -1137,13 +1205,13 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                         reply = _explain_tool_error("preview_order", p["error"])
                     else:
                         state["pending"] = p
-                        reply = show(p)
+                        reply = show(p, budget_limit=chat_budget)
         elif pending_replace and NO.match(text):
             if pending is not None:
                 state["pending"] = pending
             reply = f"Okay, I kept your current cart from {pending_replace['restaurant']}."
-        elif pending and YES.match(text):
-            if pending["needs_large_confirmation"]:
+        elif YES.match(text):
+            if isinstance(pending, dict) and pending.get("needs_large_confirmation"):
                 p = await _call_emit(s, trace, emit, "preview_order", confirm_large=True)
                 async for ev in flush_events():
                     yield ev
@@ -1151,8 +1219,12 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                     reply = p["error"]
                 else:
                     state["pending"] = p
-                    reply = show(p)
-            else:
+                    reply = show(p, budget_limit=chat_budget)
+            elif (
+                isinstance(pending, dict)
+                and isinstance(pending.get("confirmation_id"), str)
+                and pending["confirmation_id"].strip()
+            ):
                 o = await _call_emit(s, trace, emit, "place_order", confirmation_id=pending["confirmation_id"])
                 async for ev in flush_events():
                     yield ev
@@ -1166,9 +1238,16 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                         )
                     else:
                         reply = o["error"]
-                else:
+                elif isinstance(o, dict) and o.get("order_id") is not None:
                     state["order_id"] = o["order_id"]
                     reply = f"Order #{o['order_id']} is {o['status']}. Total ₹{o['total']}."
+                else:
+                    reply = "Nothing was ordered: the server did not return an order ID."
+            else:
+                reply = (
+                    "Nothing was ordered because there is no valid order preview. "
+                    "Add a dish first and review the preview before replying yes."
+                )
         elif pending and NO.match(text):
             reply = "Okay, I have not placed the order. Your cart is saved."
         else:
@@ -1178,12 +1257,17 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                 yield ev
             yield "status", {"message": "Finding safe options…", "mode": mode}
             ordinal = _parse_ordinal_add(text)
+            make_qty = _parse_make_it_qty(text)
+            force_preview = False
             last_dishes = state.get("last_dishes") or []
-            if ordinal is not None and last_dishes:
-                idx, ord_qty = ordinal
-                if -len(last_dishes) <= idx < len(last_dishes):
-                    chosen = last_dishes[idx]
-                    added = await _call_emit(s, trace, emit, "add_to_cart", dish_id=chosen["id"], quantity=ord_qty)
+            if ordinal is not None:
+                if not last_dishes:
+                    if pending is not None:
+                        state["pending"] = pending
+                    reply = "I don't have an earlier list of dishes to pick from. Which dish would you like me to add?"
+                elif -len(last_dishes) <= ordinal[0] < len(last_dishes):
+                    chosen = last_dishes[ordinal[0]]
+                    added = await _call_emit(s, trace, emit, "add_to_cart", dish_id=chosen["id"], quantity=ordinal[1])
                     async for ev in flush_events():
                         yield ev
                     if isinstance(added, dict) and "error" in added:
@@ -1199,7 +1283,7 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                             )
                             state["pending_replace"] = {
                                 "dish_id": chosen["id"],
-                                "quantity": ord_qty,
+                                "quantity": ordinal[1],
                                 "restaurant": rest_name,
                             }
                             reply = _restaurant_conflict_prompt(cur_cart)
@@ -1208,7 +1292,27 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                     else:
                         reply = ""
                 else:
+                    if pending is not None:
+                        state["pending"] = pending
                     reply = f"I only have {len(last_dishes)} dish option(s) from the last list. Which one would you like?"
+            elif make_qty is not None:
+                if not isinstance(before, dict) or not before.get("items"):
+                    reply = "Which dish do you mean? Your cart is currently empty."
+                else:
+                    target = before["items"][-1]
+                    added = await _call_emit(
+                        s, trace, emit, "add_to_cart",
+                        dish_id=target["dish_id"], quantity=make_qty, set_quantity=True,
+                    )
+                    async for ev in flush_events():
+                        yield ev
+                    if isinstance(added, dict) and "error" in added:
+                        if pending is not None:
+                            state["pending"] = pending
+                        reply = _explain_tool_error("add_to_cart", str(added["error"]))
+                    else:
+                        force_preview = True
+                        reply = ""
             else:
                 try:
                     reply = await (
@@ -1233,7 +1337,9 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
             after = await _call_emit(s, trace, emit, "view_cart")
             async for ev in flush_events():
                 yield ev
-            if isinstance(after, dict) and after.get("items") and (after != before or (pending and not state.get("pending_replace"))):
+            if isinstance(after, dict) and after.get("items") and (
+                force_preview or after != before or (pending and not state.get("pending_replace"))
+            ):
                 blocked = [i for i in after["items"] if breaks(i, avoid, diet)]
                 if blocked:
                     for i in blocked:
@@ -1250,9 +1356,13 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                         reply = _explain_tool_error("preview_order", p["error"])
                     else:
                         state["pending"] = p
-                        reply = show(p)  # Preview text always comes from code, never the model
+                        reply = show(p, budget_limit=chat_budget)  # Preview text always comes from code, never the model
             elif isinstance(after, dict) and after.get("items") and _CART_EMPTY_CLAIM_RE.search(reply or ""):
                 reply = _format_cart_truth(after)
+            else:
+                did_track = any(t.get("tool") == "track_order" and t.get("ok") for t in trace)
+                if not did_track and _claims_order_placed(reply or ""):
+                    reply = _ORDER_PLACED_BLOCKED_MSG
 
     for chunk in _chunk_text(reply):
         yield "token", {"text": chunk}

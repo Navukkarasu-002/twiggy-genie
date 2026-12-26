@@ -822,3 +822,219 @@ def test_dessert_fallback_searches_all_desserts_and_previews_or_says_none(monkey
     reply2, _ = asyncio.run(agent.chat("http://test/mcp", "tok", history, state2))
     assert cart["items"] == []
     assert "couldn't find a safe dessert" in reply2.lower()
+
+
+def test_fake_llm_order_placed_claim_is_blocked(monkeypatch):
+    class EmptySession:
+        async def list_tools(self):
+            return SimpleNamespace(tools=[
+                SimpleNamespace(name="view_cart", description="Cart", inputSchema={}),
+            ])
+
+        async def call_tool(self, tool, _args):
+            if tool == "view_cart":
+                return SimpleNamespace(isError=False, structuredContent={"items": [], "total": 0}, content=[])
+            raise AssertionError(f"Unexpected tool: {tool}")
+
+    @asynccontextmanager
+    async def fake_session(_url, _token):
+        yield EmptySession()
+
+    async def hallucinating_llm(_h, _url, _key, _payload):
+        return {"choices": [{"message": {"role": "assistant", "content": "Your order has been placed! Order #99 is confirmed."}}], "usage": {}}
+
+    monkeypatch.setattr(agent, "session", fake_session)
+    monkeypatch.setattr(agent, "llm_configured", lambda: True)
+    monkeypatch.setattr(agent, "_post_llm_with_retry", hallucinating_llm)
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    state = {}
+    reply, trace = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "did you order it?"}], state))
+    assert reply == agent._ORDER_PLACED_BLOCKED_MSG
+    assert "order_id" not in state
+    assert not any(t["tool"] == "place_order" for t in trace)
+
+    assert agent._claims_order_placed("Your order has been placed!") is True
+    assert agent._claims_order_placed("I've placed your order.") is True
+    assert agent._claims_order_placed("Order confirmed!") is True
+    assert agent._claims_order_placed("I have not placed your order yet.") is False
+    assert agent._claims_order_placed("Reply yes to place your order.") is False
+
+
+def test_yes_requires_valid_preview_and_uses_code_for_place_order(monkeypatch):
+    place_calls = []
+    approval_required = True
+
+    class OrderSession:
+        async def list_tools(self):
+            return SimpleNamespace(tools=[])
+
+        async def call_tool(self, tool, args):
+            if tool == "place_order":
+                place_calls.append(args)
+                if approval_required:
+                    return SimpleNamespace(isError=True, content=[SimpleNamespace(text="waiting for your approval: open approve page")])
+                return SimpleNamespace(isError=False, structuredContent={"order_id": 77, "status": "PLACED", "total": 440}, content=[])
+            raise AssertionError(f"Unexpected tool: {tool}")
+
+    @asynccontextmanager
+    async def fake_session(_url, _token):
+        yield OrderSession()
+
+    async def should_not_call_llm(*_args, **_kwargs):
+        raise AssertionError("LLM must not be called on 'yes'")
+
+    monkeypatch.setattr(agent, "session", fake_session)
+    monkeypatch.setattr(agent, "llm_configured", lambda: True)
+    monkeypatch.setattr(agent, "_post_llm_with_retry", should_not_call_llm)
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    # 1. No preview -> says nothing was ordered, never calls LLM or place_order
+    state_empty = {}
+    reply_empty, trace_empty = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "yes"}], state_empty))
+    assert "nothing was ordered" in reply_empty.lower()
+    assert not any(t["tool"] == "place_order" for t in trace_empty)
+    assert place_calls == []
+
+    # 2. Preview missing confirmation_id (and not needs_large_confirmation) -> nothing ordered
+    state_invalid = {"pending": {"total": 220, "needs_large_confirmation": False, "confirmation_id": None}}
+    reply_invalid, _ = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "yes"}], state_invalid))
+    assert "nothing was ordered" in reply_invalid.lower()
+    assert place_calls == []
+
+    # 3. Valid preview, approval still missing -> calls place_order, keeps pending, asks to approve
+    state_valid = {"pending": {"total": 440, "needs_large_confirmation": False, "confirmation_id": "cid-77"}}
+    reply_wait, _ = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "yes"}], state_valid))
+    assert place_calls == [{"confirmation_id": "cid-77"}]
+    assert "approve" in reply_wait.lower()
+    assert state_valid["pending"]["confirmation_id"] == "cid-77"
+    assert "order_id" not in state_valid
+
+    # 4. After approval, "yes" places order and code writes the order-placed message
+    approval_required = False
+    reply_ok, _ = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "yes"}], state_valid))
+    assert state_valid["order_id"] == 77
+    assert reply_ok == "Order #77 is PLACED. Total ₹440."
+
+
+def test_place_order_missing_order_id_does_not_claim_placed(monkeypatch):
+    class BadOrderSession:
+        async def list_tools(self):
+            return SimpleNamespace(tools=[])
+
+        async def call_tool(self, tool, _args):
+            if tool == "place_order":
+                return SimpleNamespace(isError=False, structuredContent={"status": "PLACED", "total": 220}, content=[])
+            raise AssertionError(f"Unexpected tool: {tool}")
+
+    @asynccontextmanager
+    async def fake_session(_url, _token):
+        yield BadOrderSession()
+
+    monkeypatch.setattr(agent, "session", fake_session)
+    state = {"pending": {"total": 220, "needs_large_confirmation": False, "confirmation_id": "cid-bad"}}
+    reply, _ = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "yes"}], state))
+    assert "nothing was ordered" in reply.lower()
+    assert "order_id" not in state
+
+
+def test_make_it_two_exceeds_budget_warns_and_repreviews_without_llm(monkeypatch):
+    cart = {
+        "items": [{
+            "dish_id": "D1",
+            "name": "Paneer Butter Masala",
+            "restaurant": "Spice Hub",
+            "quantity": 1,
+            "price": 220,
+            "line_total": 220,
+            "allergens": [],
+            "veg_type": "veg",
+            "jain_friendly": False,
+        }],
+        "total": 220,
+    }
+    preview_calls = 0
+
+    class CartSession:
+        async def list_tools(self):
+            return SimpleNamespace(tools=[])
+
+        async def call_tool(self, tool, args):
+            nonlocal preview_calls
+            if tool == "view_cart":
+                return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": cart["total"]}, content=[])
+            if tool == "add_to_cart":
+                assert args == {"dish_id": "D1", "quantity": 2, "set_quantity": True}
+                cart["items"][0]["quantity"] = 2
+                cart["items"][0]["line_total"] = 440
+                cart["total"] = 440
+                return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": cart["total"]}, content=[])
+            if tool == "preview_order":
+                preview_calls += 1
+                return SimpleNamespace(isError=False, structuredContent={
+                    "items": [dict(i) for i in cart["items"]],
+                    "total": 440,
+                    "over_budget": False,  # profile budget higher, chat budget was 300
+                    "needs_large_confirmation": False,
+                    "confirmation_id": "cid-qty2",
+                }, content=[])
+            raise AssertionError(f"Unexpected tool: {tool}")
+
+    @asynccontextmanager
+    async def fake_session(_url, _token):
+        yield CartSession()
+
+    async def should_not_call_llm(*_args, **_kwargs):
+        raise AssertionError("LLM must not refuse 'make it two'")
+
+    monkeypatch.setattr(agent, "session", fake_session)
+    monkeypatch.setattr(agent, "llm_configured", lambda: True)
+    monkeypatch.setattr(agent, "_post_llm_with_retry", should_not_call_llm)
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    state = {"pending": {"confirmation_id": "cid-old", "needs_large_confirmation": False, "total": 220}}
+    history = [
+        {"role": "user", "content": "veg food under 300"},
+        {"role": "user", "content": "make it two"},
+    ]
+    reply, trace = asyncio.run(agent.chat("http://test/mcp", "tok", history, state))
+    assert cart["items"][0]["quantity"] == 2
+    assert cart["total"] == 440
+    assert preview_calls == 1
+    assert state["pending"]["confirmation_id"] == "cid-qty2"
+    assert "warning:" in reply.lower()
+    assert "300" in reply
+    assert "yes" in reply.lower()
+    assert not any(t["tool"] == "place_order" for t in trace)
+
+
+def test_add_first_one_with_no_earlier_list_asks_which_dish(monkeypatch):
+    class EmptyListSession:
+        async def list_tools(self):
+            return SimpleNamespace(tools=[])
+
+        async def call_tool(self, tool, _args):
+            if tool == "view_cart":
+                return SimpleNamespace(isError=False, structuredContent={"items": [], "total": 0}, content=[])
+            raise AssertionError(f"Must not search or add when no earlier dish list exists: {tool}")
+
+    @asynccontextmanager
+    async def fake_session(_url, _token):
+        yield EmptyListSession()
+
+    async def should_not_call_llm(*_args, **_kwargs):
+        raise AssertionError("LLM must not pick a random dish for 'add the first one'")
+
+    monkeypatch.setattr(agent, "session", fake_session)
+    monkeypatch.setattr(agent, "llm_configured", lambda: True)
+    monkeypatch.setattr(agent, "_post_llm_with_retry", should_not_call_llm)
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    state = {}
+    reply, trace = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "add the first one"}], state))
+    assert "which dish" in reply.lower()
+    assert not any(t["tool"] in ("add_to_cart", "search_restaurants", "place_order") for t in trace)
