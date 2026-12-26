@@ -373,6 +373,45 @@ def _is_restaurant_search_only(text: str) -> bool:
     return False
 
 
+_BARE_ORDER_ID_RE = re.compile(
+    r"^\s*(?:order\s+|ord[- ]?|#)?(\d+)\s*[.?!]*\s*$",
+    re.I,
+)
+
+_MALFORMED_ORD_ID_RE = re.compile(
+    r"^\s*ord[- ]?[a-z0-9]+\s*[.?!]*\s*$",
+    re.I,
+)
+
+_TRACK_NO_ID_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:track(?:\s+my)?\s+order|check(?:\s+my)?\s+order(?:\s+status)?|order\s+status|where(?:'s|\s+is)\s+my\s+order)\s*[.?!]*\s*$",
+    re.I,
+)
+
+
+def _parse_order_id(text: str) -> tuple[int | None, str]:
+    """Extract numeric order ID and human-readable label from inputs like 'ORD-99999', '#12', or '12'."""
+    raw = (text or "").strip()
+    m = re.search(r"\b(ord[- ]?\d+)\b", raw, re.I)
+    if m:
+        label = m.group(1).upper().replace(" ", "-")
+        return int(re.search(r"\d+", label).group(0)), label
+    m2 = re.search(r"#(\d+)|\b(\d+)\b", raw)
+    if m2:
+        num = m2.group(1) or m2.group(2)
+        return int(num), f"#{num}"
+    return None, ""
+
+
+def _format_order_error(tool: str, err: str, label: str = "") -> str:
+    low = (err or "").lower()
+    if "not found" in low:
+        if label:
+            return f"Order not found for {label}. Please check the order number and try again."
+        return "Order not found. Please check the order number and try again."
+    return _explain_tool_error(tool, err)
+
+
 def _parse_ordinal_remove(text: str) -> int | None:
     """Parse requests like 'remove the second item' or 'delete item 2'. Returns 0-based index (or -1 for last)."""
     t = text.lower().strip()
@@ -756,23 +795,27 @@ async def rules(
         return "Could not read your cart. Please try again."
 
     if re.search(r"\b(track|status)\b", t):
-        m = re.search(r"#?(\d+)", t)
-        if not m:
+        oid, label = _parse_order_id(text)
+        if oid is None:
+            if state is not None:
+                state["awaiting_order_id"] = "track"
             return "Which order number would you like to track?"
-        o = await _call_emit(s, trace, emit, "track_order", order_id=int(m[1]))
+        o = await _call_emit(s, trace, emit, "track_order", order_id=oid)
         if isinstance(o, dict) and "error" in o:
-            return o["error"]
+            return _format_order_error("track_order", str(o["error"]), label)
         if not isinstance(o, dict):
             return "Could not track that order. Please try again."
         return f"Order #{o['order_id']} is **{o['status']}** (Total: ₹{o['total']})."
 
     if re.search(r"\bcancel\b", t):
-        m = re.search(r"#?(\d+)", t)
-        if not m:
+        oid, label = _parse_order_id(text)
+        if oid is None:
+            if state is not None:
+                state["awaiting_order_id"] = "cancel"
             return "Which order number would you like to cancel?"
-        o = await _call_emit(s, trace, emit, "cancel_order", order_id=int(m[1]))
+        o = await _call_emit(s, trace, emit, "cancel_order", order_id=oid)
         if isinstance(o, dict) and "error" in o:
-            return o["error"]
+            return _format_order_error("cancel_order", str(o["error"]), label)
         if not isinstance(o, dict):
             return "Could not cancel that order. Please try again."
         return f"Order #{o['order_id']} has been **{o['status']}**."
@@ -1342,7 +1385,35 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
         chat_budget = stated_constraints(history).get("price_total")
         pending_replace = state.pop("pending_replace", None)
         pending = state.pop("pending", None)
-        if pending_replace and YES.match(text):
+        awaiting_order_id = state.pop("awaiting_order_id", None)
+        if awaiting_order_id in ("track", "cancel") and (
+            _BARE_ORDER_ID_RE.match(text) or _MALFORMED_ORD_ID_RE.match(text)
+        ):
+            if pending is not None:
+                state["pending"] = pending
+            oid, label = _parse_order_id(text)
+            if oid is None:
+                state["awaiting_order_id"] = awaiting_order_id
+                reply = "Order not found. Please enter a valid order number (for example, 1, #1, or ORD-1)."
+            else:
+                tool_name = "track_order" if awaiting_order_id == "track" else "cancel_order"
+                o = await _call_emit(s, trace, emit, tool_name, order_id=oid)
+                async for ev in flush_events():
+                    yield ev
+                if isinstance(o, dict) and "error" in o:
+                    reply = _format_order_error(tool_name, str(o["error"]), label)
+                elif not isinstance(o, dict):
+                    reply = f"Could not {awaiting_order_id} that order. Please try again."
+                elif tool_name == "track_order":
+                    reply = f"Order #{o['order_id']} is **{o['status']}** (Total: ₹{o['total']})."
+                else:
+                    reply = f"Order #{o['order_id']} has been **{o['status']}**."
+        elif _TRACK_NO_ID_RE.match(text):
+            if pending is not None:
+                state["pending"] = pending
+            state["awaiting_order_id"] = "track"
+            reply = "Which order number would you like to track?"
+        elif pending_replace and YES.match(text):
             cur = await _call_emit(s, trace, emit, "view_cart")
             async for ev in flush_events():
                 yield ev
@@ -1576,7 +1647,7 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                     return
                 async for ev in flush_events():
                     yield ev
-            if read_only_turn:
+            if read_only_turn or state.get("awaiting_order_id"):
                 if pending is not None and not state.get("pending"):
                     state["pending"] = pending
                 did_track = any(t.get("tool") == "track_order" and t.get("ok") for t in trace)
