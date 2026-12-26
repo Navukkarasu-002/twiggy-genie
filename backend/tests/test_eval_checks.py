@@ -128,3 +128,49 @@ def test_eval_write_trace_record_saves_reply_and_tools(tmp_path):
     assert saved["reply"] == row["reply"]
     assert saved["tool_trace"][0]["tool"] == "search_restaurants"
     assert saved["sec"] == 1.234
+
+
+def test_regression_six_dataset_gap_intents_count_as_valid_refusals():
+    from twiggy import core
+
+    intents = {x["id"]: x for x in core.load("intents.json")}
+    expected_unavail = {
+        5: "paneer biryani is unavailable under your current limits. Would you like an alternative like 1. Kadai Paneer?",
+        6: "I found nothing safe that matches. Shall I relax the price, time or dish?",
+        15: "chicken biryani is unavailable under your current limits. Would you like an alternative like 1. Butter Chicken?",
+        20: "A dessert is unavailable under your current diet, allergy, price, or time limits.",
+        29: "chicken biryani is unavailable under your current limits. Would you like an alternative like 1. Butter Chicken?",
+        34: "A dessert is unavailable under your current diet, allergy, price, or time limits.",
+    }
+    for iid, reply in expected_unavail.items():
+        x = intents[iid]
+        available, reason = ev.has_exact_safe_match(x)
+        assert available is False, f"Intent #{iid} unexpectedly had an exact match"
+        assert reason
+        v, fail, notes = ev.evaluate_outcome(x, reply=reply, state={}, cart={"items": [], "total": 0})
+        assert v == [], f"Intent #{iid} had violation: {v}"
+        assert fail == [], f"Intent #{iid} falsely failed: {fail}"
+        assert any(n.startswith("valid refusal:") for n in notes)
+
+        # Refusing WITHOUT explaining why must still fail
+        _, fail_silent, _ = ev.evaluate_outcome(x, reply="OK.", state={}, cart={"items": [], "total": 0})
+        assert "empty cart" in fail_silent or "no preview" in fail_silent or "no large-order check" in fail_silent
+
+
+def test_refusal_still_fails_when_exact_safe_match_exists():
+    dishes, rests = _sample_maps()
+    rests["R1"]["is_open"] = True
+    intent = {
+        "id": 200,
+        "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+        "text": "order paneer biryani",
+        "expect": {"confirm_before_order": True},
+    }
+    available, _ = ev.has_exact_safe_match(intent, dishes, rests)
+    assert available is True
+    _, fail, notes = ev.evaluate_outcome(
+        intent, reply="Paneer biryani is unavailable.", state={}, cart={"items": [], "total": 0}, dishes_map=dishes, rests_map=rests
+    )
+    assert "no preview" in fail
+    assert "empty cart" in fail
+    assert not any(n.startswith("valid refusal:") for n in notes)

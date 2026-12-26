@@ -771,6 +771,7 @@ def place_order(u: dict, confirmation_id: str) -> dict:
         session.add(OrderTracking(order_id=order.id, status="PLACED", note=STAGE_NOTES["PLACED"]))
 
         session.delete(preview)
+        session.execute(delete(Approval).where(Approval.preview_id == preview.id))
         session.execute(delete(LargeOrderAck).where(LargeOrderAck.user_id == u["id"]))
         session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
         cart.restaurant_id = None

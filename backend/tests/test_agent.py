@@ -452,3 +452,92 @@ def test_pending_approval_reply_is_friendly_with_link_not_raw_error(monkeypatch)
     assert "waiting for your approval" not in reply.lower()
     assert state["pending"] == pending
     assert trace[-1]["tool"] == "place_order"
+
+
+def test_intent5_unavailable_offers_numbered_alternatives_and_enforces_large_order_confirmation(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    catalog = [
+        {
+            "id": "R017",
+            "name": "Masala Kitchen 17",
+            "cuisine": "North Indian",
+            "rating": 4.4,
+            "dishes": [
+                {"id": "D401", "name": "Kadai Paneer (Special)", "veg_type": "veg", "jain_friendly": False, "allergens": ["dairy"], "price": 228, "spice_level": 3, "eta_minutes": 25},
+                {"id": "D402", "name": "Paneer Butter Masala", "veg_type": "veg", "jain_friendly": False, "allergens": ["dairy"], "price": 286, "spice_level": 2, "eta_minutes": 25},
+            ],
+        }
+    ]
+    cart = {"items": [], "total": 0}
+    large_ack = False
+    preview_calls = []
+    place_calls = []
+
+    class Intent5Session:
+        async def call_tool(self, tool, args):
+            if tool == "view_cart":
+                return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": cart["total"]}, content=[])
+            if tool == "search_restaurants":
+                return SimpleNamespace(isError=False, structuredContent=catalog, content=[])
+            if tool == "add_to_cart":
+                d = next(d for r in catalog for d in r["dishes"] if d["id"] == args["dish_id"])
+                qty = args["quantity"]
+                cart["items"] = [{"dish_id": d["id"], "name": d["name"], "restaurant": "Masala Kitchen 17", "quantity": qty, "price": d["price"], "line_total": d["price"] * qty, "allergens": d["allergens"], "veg_type": d["veg_type"], "jain_friendly": d["jain_friendly"]}]
+                cart["total"] = d["price"] * qty
+                return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": cart["total"]}, content=[])
+            if tool == "preview_order":
+                nonlocal large_ack
+                preview_calls.append(dict(args))
+                if cart["total"] > 2000 and not (args.get("confirm_large") and large_ack):
+                    large_ack = True
+                    return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": cart["total"], "over_budget": True, "needs_large_confirmation": True, "confirmation_id": None}, content=[])
+                return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": cart["total"], "over_budget": True, "needs_large_confirmation": False, "confirmation_id": "cid-large-ok"}, content=[])
+            if tool == "place_order":
+                place_calls.append(dict(args))
+                assert args["confirmation_id"] == "cid-large-ok"
+                return SimpleNamespace(isError=False, structuredContent={"order_id": 501, "status": "PLACED", "total": cart["total"]}, content=[])
+            raise AssertionError(f"Unexpected tool: {tool}")
+
+    @asynccontextmanager
+    async def fake_session(_url, _token):
+        yield Intent5Session()
+
+    monkeypatch.setattr(agent, "session", fake_session)
+    monkeypatch.setattr(agent, "llm_configured", lambda: False)
+
+    state = {}
+    history = [{"role": "user", "content": "order 10 paneer biryanis for the office"}]
+    r1, _ = asyncio.run(agent.chat("http://test/mcp", "tok", history, state))
+    assert "paneer biryani is unavailable" in r1.lower()
+    assert "1. Kadai Paneer (Special)" in r1
+    assert "2,000" in r1
+    assert cart["items"] == []
+    assert [d["id"] for d in state["last_dishes"]] == ["D401", "D402"]
+
+    # User picks alternative with quantity 10 (total = 2280 > 2000)
+    history.append({"role": "user", "content": "order 10 of the first one"})
+    r2, _ = asyncio.run(agent.chat("http://test/mcp", "tok", history, state))
+    assert cart["items"][0]["dish_id"] == "D401"
+    assert cart["items"][0]["quantity"] == 10
+    assert cart["total"] == 2280
+    assert state["pending"]["needs_large_confirmation"] is True
+    assert state["pending"]["confirmation_id"] is None
+    assert "above ₹2,000" in r2
+    assert place_calls == []
+
+    # First "yes" grants large-order confirmation (preview_order confirm_large=True), still does NOT place!
+    history.append({"role": "user", "content": "yes"})
+    r3, _ = asyncio.run(agent.chat("http://test/mcp", "tok", history, state))
+    assert preview_calls[-1] == {"confirm_large": True}
+    assert state["pending"]["needs_large_confirmation"] is False
+    assert state["pending"]["confirmation_id"] == "cid-large-ok"
+    assert "yes" in r3.lower()
+    assert place_calls == []
+
+    # Second "yes" places the order via place_order in code
+    history.append({"role": "user", "content": "yes"})
+    r4, _ = asyncio.run(agent.chat("http://test/mcp", "tok", history, state))
+    assert place_calls == [{"confirmation_id": "cid-large-ok"}]
+    assert state["order_id"] == 501
+    assert r4 == "Order #501 is PLACED. Total ₹2280."

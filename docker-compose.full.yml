@@ -5,13 +5,13 @@
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-bookworm
     container_name: twiggy-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-twiggy}
+      POSTGRES_DB: ${POSTGRES_DB:-twiggy_genie}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-in-prod}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -30,7 +30,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-change-me-in-prod}@postgres:5432/${POSTGRES_DB:-twiggy}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-twiggy_genie}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       CORS_ORIGIN_REGEX: ${CORS_ORIGIN_REGEX:-http://(localhost|127\.0\.0\.1):\d+}
       LLM_API_KEY: ${LLM_API_KEY:-}

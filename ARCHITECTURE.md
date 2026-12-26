@@ -72,13 +72,14 @@ erDiagram
 - **Prompt-injection isolation:** `restaurants.description` is stored in PostgreSQL but never serialized into REST responses or MCP tool outputs, so untrusted text has no path to the model.
 - **Cart & restaurant rules:** one restaurant per cart; closed restaurants (`is_open=false`) are refused; cancellation is allowed only while `status` is `PLACED` or `ACCEPTED`.
 - **Auth storage:** passwords use salted PBKDF2-HMAC-SHA256 (200,000 iterations); Bearer tokens are stored only as SHA-256 hashes.
-- **Human approval:** when `REQUIRE_HUMAN_APPROVAL=true`, `place_order` requires an entry in `approvals` written via password-verified `/api/approval/approve` (used by `frontend/approve.html`). `eval-*@test` accounts bypass this step for automated evals.
+- **Human approval:** when `REQUIRE_HUMAN_APPROVAL=true`, `place_order` requires an entry in `approvals` written via password-verified `/api/approval/approve` (used by `frontend/approve.html`). `eval-*@test` accounts bypass this step for automated evals. Consumed approval rows are deleted on order placement.
 
 ## Ask vs. Act in Genie
 
 - In LLM mode (`backend/twiggy/agent.py`), `preview_order` and `place_order` are **filtered out** of the tool list exposed to the model and blocked in tool dispatch.
 - Application code calls `preview_order` after cart updates and calls `place_order` only after an explicit `"yes"` reply to that preview.
 - Vague requests are instructed to ask a single clarifying question.
+- When a requested dish is unavailable, the offline planner preserves natural dish word order, stores numbered safe alternatives in `state["last_dishes"]`, and hints that quantities pushing totals above `₹2,000` still require the two-step large-order confirmation.
 
 ## Key Trade-offs
 

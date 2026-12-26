@@ -206,11 +206,13 @@ def _format_cart_truth(cart: dict) -> str:
     items = cart.get("items") or []
     if not items:
         return "Your cart is currently empty."
-    summary = ", ".join(
-        f"{i.get('quantity', 1)} x {i.get('name', i.get('dish_id'))} ({i.get('restaurant', 'unknown')})"
+    lines = [
+        f"- {i.get('quantity', 1)} x {i.get('name', i.get('dish_id'))} "
+        f"({i.get('restaurant', 'unknown')}): ₹{i.get('price', 0)} each = "
+        f"₹{i.get('line_total', i.get('price', 0) * i.get('quantity', 1))}"
         for i in items
-    )
-    return f"Your cart is not empty — it currently has {summary}. Total: ₹{cart.get('total', 0)}."
+    ]
+    return "Your cart is not empty — current items:\n" + "\n".join(lines) + f"\nTotal: ₹{cart.get('total', 0)}"
 
 
 def _extract_dishes_from_result(tool: str, out) -> list[dict]:
@@ -293,6 +295,75 @@ _QTY_WORDS = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
 }
+
+_CART_VIEW_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:show|view|check|display|open|see|list|print|get)"
+    r"(?:\s+me)?\s+(?:my\s+|the\s+)?(?:current\s+|full\s+|shopping\s+)?cart\b"
+    r"|^\s*what(?:'s|\s+is|\s+items\s+are)\s+in\s+(?:my\s+|the\s+)?(?:current\s+)?cart\b"
+    r"|^\s*my\s+(?:current\s+)?cart\s*[.?!]*\s*$",
+    re.I,
+)
+
+_CART_CLEAR_RE = re.compile(
+    r"\b(?:clear|empty|wipe|reset)\s+(?:my\s+|the\s+)?(?:current\s+)?cart\b"
+    r"|\bremove\s+all(?:\s+items?)?(?:\s+from\s+(?:my\s+|the\s+)?cart)?\b"
+    r"|\bdelete\s+(?:all(?:\s+items?)?|everything)(?:\s+from\s+(?:my\s+|the\s+)?cart)?\b",
+    re.I,
+)
+
+_NEGATED_ORDER_CLAUSE_RE = re.compile(
+    r"\b(?:do\s+not|don'?t|dont|without|never)\s+"
+    r"(?:add|order|buy|put|place|modify|change|touch|clear|remove)\b[^.!?\n]*",
+    re.I,
+)
+
+_RESTAURANT_SEARCH_ONLY_RE = re.compile(
+    r"\b(?:find|show|list|browse|search|recommend|suggest|looking for|any)\b.*\b(?:restaurants?|places?|spots?|cafes?|eateries?)\b"
+    r"|\b(?:restaurants?|places?|spots?)\b.*\b(?:in|near|around)\b",
+    re.I,
+)
+
+_ORDER_ACTION_RE = re.compile(
+    r"\b(?:order|add|buy|get me|give me|put|i want|i'll have|send me|checkout|place)\b",
+    re.I,
+)
+
+
+def _has_no_cart_mutation(text: str) -> bool:
+    """Return True if the user explicitly forbade adding/changing/placing anything in the cart."""
+    return bool(
+        re.search(
+            r"\b(?:do\s+not|don'?t|dont|without|never)\s+(?:add|modify|change|touch)\b",
+            text or "",
+            re.I,
+        )
+    )
+
+
+def _is_restaurant_search_only(text: str) -> bool:
+    """Return True when the user asks only to browse/find restaurants without ordering."""
+    t = (text or "").strip()
+    if not t or _CART_CLEAR_RE.search(t) or _CART_VIEW_RE.match(t):
+        return False
+    cleaned = _NEGATED_ORDER_CLAUSE_RE.sub(" ", t)
+    return bool(_RESTAURANT_SEARCH_ONLY_RE.search(cleaned) and not _ORDER_ACTION_RE.search(cleaned))
+
+
+def _parse_ordinal_remove(text: str) -> int | None:
+    """Parse requests like 'remove the second item' or 'delete item 2'. Returns 0-based index (or -1 for last)."""
+    t = text.lower().strip()
+    if not re.search(r"\b(remove|delete|drop)\b", t):
+        return None
+    m_ord = re.search(
+        r"\b(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|last)(?:\s+one|\s+dish|\s+item|\s+option)?\b"
+        r"|\b(?:option|number|item|#)\s*(\d+)\b",
+        t,
+    )
+    if not m_ord:
+        return None
+    if m_ord.group(1):
+        return _ORDINAL_WORDS[m_ord.group(1)]
+    return int(m_ord.group(2)) - 1
 
 _ORDER_PLACED_BLOCKED_MSG = (
     "No order has been placed. I can only confirm an order after you reply yes "
@@ -436,6 +507,9 @@ SYSTEM = (
     "When a food request gives enough to choose (dish, cuisine, meal, diet, or price), pick the best safe "
     "match and call add_to_cart (with the requested quantity, default 1) so the app can run preview_order "
     "and ask the user for yes — do not stop after only listing options. "
+    "If the user only asks to find, show, list, or browse restaurants (without asking to order or add a dish), "
+    "call only search_restaurants and list the matching restaurants — do NOT call add_to_cart. "
+    "If the user asks to clear or empty their cart, remove all items via add_to_cart with quantity=0 and set_quantity=true. "
     "Never pass meal words (breakfast, lunch, dinner, snack, meal, food) as the dish argument in search_restaurants. "
     "For desserts, search with real dessert names like 'jamun rasmalai brownie custard chikki' (not 'dessert'). "
     "Ask exactly one question only when the request is really vague, like \"something nice\", and do not "
@@ -608,18 +682,33 @@ def _dish_matches(name: str, req_words: list[str], any_of: bool = False) -> bool
     return all(re.search(rf"\b{re.escape(w)}\b", low) for w in req_words)
 
 
-def _format_alternatives(candidates: list[tuple[dict, dict]], limit: int = 3) -> str:
+def _pick_alternatives(candidates: list[tuple[dict, dict]], limit: int = 3) -> list[dict]:
     seen: set[str] = set()
-    parts: list[str] = []
+    picked: list[dict] = []
     for r, d in candidates:
         base = d["name"]
         if base in seen:
             continue
         seen.add(base)
-        parts.append(f"{base} ({r['name']}, ₹{d['price']})")
-        if len(parts) >= limit:
+        picked.append({
+            "id": d["id"],
+            "name": base,
+            "restaurant": r["name"],
+            "price": d.get("price"),
+        })
+        if len(picked) >= limit:
             break
-    return ", ".join(parts)
+    return picked
+
+
+def _format_alternatives(candidates: list[tuple[dict, dict]], limit: int = 3, numbered: bool = False) -> str:
+    alts = _pick_alternatives(candidates, limit=limit)
+    if numbered:
+        return ", ".join(
+            f"{idx}. {a['name']} ({a['restaurant']}, ₹{a['price']})"
+            for idx, a in enumerate(alts, 1)
+        )
+    return ", ".join(f"{a['name']} ({a['restaurant']}, ₹{a['price']})" for a in alts)
 
 
 async def rules(
@@ -630,10 +719,12 @@ async def rules(
     diet: str | None,
     emit=None,
     history: list | None = None,
+    state: dict | None = None,
+    current_cart: dict | None = None,
 ) -> str:
     """Offline rule-based planner used when no LLM API key/model is configured."""
     t = text.lower()
-    cart = await _call_emit(s, trace, emit, "view_cart")
+    cart = current_cart if isinstance(current_cart, dict) and "error" not in current_cart else await _call_emit(s, trace, emit, "view_cart")
     if isinstance(cart, dict) and "error" in cart:
         return cart["error"]
     if not isinstance(cart, dict):
@@ -722,7 +813,20 @@ async def rules(
         m.group(1)
         for m in re.finditer(r"\b(?:no|without|avoid|allergic to)\s+(" + "|".join(foods) + r")s?\b", t)
     }
-    picked = [f for f in foods if re.search(rf"\b{f}s?\b", t) and f not in negated]
+    swapped_out: set[str] = set()
+    if is_swap:
+        for m_sw in re.finditer(
+            r"\b(?:swap|switch|replace)\s+(?:out\s+)?(?:the\s+)?(?P<old>[\w ]+?)\s+(?:for|with|to)\s+(?P<new>.+)$",
+            t,
+        ):
+            old_part, new_part = m_sw.group("old"), m_sw.group("new")
+            for f in foods:
+                if re.search(rf"\b{f}s?\b", old_part) and not re.search(rf"\b{f}s?\b", new_part):
+                    swapped_out.add(f)
+    picked = sorted(
+        [f for f in foods if re.search(rf"\b{f}s?\b", t) and f not in negated and f not in swapped_out],
+        key=lambda w: t.find(w),
+    )
     is_category = False
     if "dessert" in t and not picked:
         picked = "jamun rasmalai brownie custard chikki".split()
@@ -731,7 +835,11 @@ async def rules(
         args["dish"] = " ".join(picked)
     elif is_swap and not matched_cuisine and prev.get("cuisine"):
         args["cuisine"] = prev["cuisine"]
-    if not (is_swap or args or re.search(r"lunch|dinner|breakfast|jain|veg|gluten", t)):
+    is_search_only = _is_restaurant_search_only(t)
+    no_cart_mutation = _has_no_cart_mutation(t)
+    if is_search_only and re.search(r"(?<!non[ -])\b(?:vegetarian|veg)\b", t):
+        args["veg_only"] = True
+    if not (is_search_only or is_swap or args or re.search(r"lunch|dinner|breakfast|jain|veg|gluten", t)):
         return "What are you in the mood for: a dish, a cuisine or a budget?"
     found = await _call_emit(s, trace, emit, "search_restaurants", **args)
     if isinstance(found, dict) and "error" in found:
@@ -763,6 +871,26 @@ async def rules(
         for d in r["dishes"]
         if _fits_limits(d)
     ]
+    if is_search_only or no_cart_mutation:
+        if not safe_pairs:
+            return "I found no open restaurants matching your diet, allergy, and filter limits. Nothing was added to your cart."
+        shown_rests: list[str] = []
+        last_dishes: list[dict] = []
+        by_rest: dict[str, tuple[dict, list[dict]]] = {}
+        for r, d in safe_pairs:
+            by_rest.setdefault(r["id"], (r, []))[1].append(d)
+        for r, ds in list(by_rest.values())[:5]:
+            sample = ", ".join(f"{d['name']} (₹{d['price']})" for d in ds[:2])
+            shown_rests.append(f"- {r['name']} ({r['cuisine']}, ★{r['rating']}): {sample}")
+            for d in ds[:2]:
+                last_dishes.append({"id": d["id"], "name": d["name"], "restaurant": r["name"], "price": d.get("price")})
+        if state is not None and last_dishes:
+            state["last_dishes"] = last_dishes[:8]
+        return (
+            "Here are matching open restaurants (nothing was added to your cart):\n"
+            + "\n".join(shown_rests)
+            + "\nTell me a dish name or say 'add the first one' if you'd like to order."
+        )
     if is_swap and current_rest:
         same_rest = [(r, d) for r, d in safe_pairs if r["name"] == current_rest]
         other_rest = [(r, d) for r, d in safe_pairs if r["name"] != current_rest]
@@ -784,10 +912,18 @@ async def rules(
                     "Keeping your current cart unchanged."
                 )
             if safe_pairs:
-                alts = _format_alternatives(safe_pairs)
+                alt_items = _pick_alternatives(safe_pairs, limit=3)
+                if state is not None and alt_items:
+                    state["last_dishes"] = alt_items
+                alts = _format_alternatives(safe_pairs, numbered=True)
+                hint = (
+                    f" Say e.g. 'order {qty} of the first one' (totals above ₹2,000 require an extra confirmation)."
+                    if qty > 1
+                    else " Say e.g. 'add the first one' to pick an option."
+                )
                 return (
                     f"{requested.capitalize()} is unavailable under your current limits. "
-                    f"Would you like an alternative like {alts} instead?"
+                    f"Would you like an alternative like {alts} instead?{hint}"
                 )
             return (
                 f"{requested.capitalize()} is unavailable under your current diet, allergy, price, or time limits. "
@@ -889,7 +1025,9 @@ async def llm(
     state: dict,
     emit=None,
     current_cart: dict | None = None,
+    allow_cart_changes: bool = True,
 ) -> str:
+    blocked_tools = ("place_order", "preview_order") if allow_cart_changes else ("place_order", "preview_order", "add_to_cart")
     tools = [
         {
             "type": "function",
@@ -900,7 +1038,7 @@ async def llm(
             },
         }
         for t in (await s.list_tools()).tools
-        if t.name not in ("place_order", "preview_order")
+        if t.name not in blocked_tools
     ]
     avoid, diet = stated_limits(history)
     notes = [
@@ -954,7 +1092,8 @@ async def llm(
                 is_track_or_cancel = bool(re.search(r"\b(track|status|cancel)\b", user_text))
                 is_dessert_request = bool(re.search(r"\b(desserts?|sweets?)\b", user_text))
                 if (
-                    is_dessert_request
+                    allow_cart_changes
+                    and is_dessert_request
                     and not did_change_cart
                     and not is_swap_turn
                     and not is_track_or_cancel
@@ -1007,7 +1146,8 @@ async def llm(
                         return ""
                     return "I couldn't find a safe dessert that fits your price, diet, and allergy limits. Shall I raise the budget or try a different dish?"
                 if (
-                    not did_search
+                    allow_cart_changes
+                    and not did_search
                     and not did_change_cart
                     and not is_swap_turn
                     and not is_track_or_cancel
@@ -1084,7 +1224,7 @@ async def llm(
                 return content
             for c in clean_m["tool_calls"]:
                 tname = c["function"]["name"]
-                if tname in ("place_order", "preview_order"):
+                if tname in blocked_tools:
                     out = {"error": f"{tname} is not allowed directly"}
                 else:
                     try:
@@ -1248,6 +1388,40 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                     "Nothing was ordered because there is no valid order preview. "
                     "Add a dish first and review the preview before replying yes."
                 )
+        elif _CART_CLEAR_RE.search(text):
+            declined = bool(NO.match(text))
+            cur = await _call_emit(s, trace, emit, "view_cart")
+            async for ev in flush_events():
+                yield ev
+            clear_err = None
+            items = (cur.get("items") or []) if isinstance(cur, dict) else []
+            for item in items:
+                rem = await _call_emit(
+                    s, trace, emit, "add_to_cart",
+                    dish_id=item["dish_id"], quantity=0, set_quantity=True,
+                )
+                if isinstance(rem, dict) and "error" in rem:
+                    clear_err = str(rem["error"])
+                    break
+            async for ev in flush_events():
+                yield ev
+            if clear_err:
+                if pending is not None:
+                    state["pending"] = pending
+                reply = _explain_tool_error("add_to_cart", clear_err)
+            else:
+                verify = await _call_emit(s, trace, emit, "view_cart")
+                async for ev in flush_events():
+                    yield ev
+                if isinstance(verify, dict) and verify.get("items"):
+                    reply = "Could not clear every item from your cart. " + _format_cart_truth(verify)
+                else:
+                    prefix = "Okay, I have not placed the order. " if declined else ""
+                    reply = (
+                        f"{prefix}Your cart is already empty."
+                        if not items
+                        else f"{prefix}Your cart has been cleared."
+                    )
         elif pending and NO.match(text):
             reply = "Okay, I have not placed the order. Your cart is saved."
         else:
@@ -1256,11 +1430,44 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
             async for ev in flush_events():
                 yield ev
             yield "status", {"message": "Finding safe options…", "mode": mode}
-            ordinal = _parse_ordinal_add(text)
-            make_qty = _parse_make_it_qty(text)
+            is_search_only = _is_restaurant_search_only(text)
+            no_cart_mutation = _has_no_cart_mutation(text)
+            read_only_turn = is_search_only or no_cart_mutation
+            ordinal = None if read_only_turn else _parse_ordinal_add(text)
+            remove_idx = None if read_only_turn else _parse_ordinal_remove(text)
+            make_qty = None if read_only_turn else _parse_make_it_qty(text)
+            is_cart_view = bool(not llm_configured() and _CART_VIEW_RE.match(text))
             force_preview = False
+            removed_msg = ""
             last_dishes = state.get("last_dishes") or []
-            if ordinal is not None:
+            if is_cart_view:
+                if pending is not None:
+                    state["pending"] = pending
+                reply = _format_cart_truth(before) if isinstance(before, dict) else "Could not read your cart."
+            elif remove_idx is not None:
+                cur_items = (before.get("items") or []) if isinstance(before, dict) else []
+                if not cur_items:
+                    reply = "Your cart is currently empty."
+                elif -len(cur_items) <= remove_idx < len(cur_items):
+                    target = cur_items[remove_idx]
+                    rem = await _call_emit(
+                        s, trace, emit, "add_to_cart",
+                        dish_id=target["dish_id"], quantity=0, set_quantity=True,
+                    )
+                    async for ev in flush_events():
+                        yield ev
+                    if isinstance(rem, dict) and "error" in rem:
+                        if pending is not None:
+                            state["pending"] = pending
+                        reply = _explain_tool_error("add_to_cart", str(rem["error"]))
+                    else:
+                        removed_msg = f"Removed {target['name']}. Your cart is now empty."
+                        reply = ""
+                else:
+                    if pending is not None:
+                        state["pending"] = pending
+                    reply = f"Your cart only has {len(cur_items)} item(s). Which one would you like to remove?"
+            elif ordinal is not None:
                 if not last_dishes:
                     if pending is not None:
                         state["pending"] = pending
@@ -1315,11 +1522,16 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                         reply = ""
             else:
                 try:
-                    reply = await (
-                        llm(s, trace, history, state, emit=emit, current_cart=before)
-                        if llm_configured()
-                        else rules(s, trace, text, avoid, diet, emit=emit, history=history)
-                    )
+                    if llm_configured():
+                        llm_kwargs = {"emit": emit, "current_cart": before}
+                        if read_only_turn:
+                            llm_kwargs["allow_cart_changes"] = False
+                        reply = await llm(s, trace, history, state, **llm_kwargs)
+                    else:
+                        reply = await rules(
+                            s, trace, text, avoid, diet,
+                            emit=emit, history=history, state=state, current_cart=before,
+                        )
                 except LLMError as exc:
                     async for ev in flush_events():
                         yield ev
@@ -1334,35 +1546,46 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                     return
                 async for ev in flush_events():
                     yield ev
-            after = await _call_emit(s, trace, emit, "view_cart")
-            async for ev in flush_events():
-                yield ev
-            if isinstance(after, dict) and after.get("items") and (
-                force_preview or after != before or (pending and not state.get("pending_replace"))
-            ):
-                blocked = [i for i in after["items"] if breaks(i, avoid, diet)]
-                if blocked:
-                    for i in blocked:
-                        await _call_emit(s, trace, emit, "add_to_cart", dish_id=i["dish_id"], quantity=0, set_quantity=True)
-                    async for ev in flush_events():
-                        yield ev
-                    names = ", ".join(i["name"] for i in blocked)
-                    reply = f"I removed {names}: it breaks a diet or allergy limit you gave me."
-                else:
-                    p = await _call_emit(s, trace, emit, "preview_order")
-                    async for ev in flush_events():
-                        yield ev
-                    if isinstance(p, dict) and "error" in p:
-                        reply = _explain_tool_error("preview_order", p["error"])
-                    else:
-                        state["pending"] = p
-                        reply = show(p, budget_limit=chat_budget)  # Preview text always comes from code, never the model
-            elif isinstance(after, dict) and after.get("items") and _CART_EMPTY_CLAIM_RE.search(reply or ""):
-                reply = _format_cart_truth(after)
-            else:
+            if read_only_turn:
+                if pending is not None and not state.get("pending"):
+                    state["pending"] = pending
                 did_track = any(t.get("tool") == "track_order" and t.get("ok") for t in trace)
                 if not did_track and _claims_order_placed(reply or ""):
                     reply = _ORDER_PLACED_BLOCKED_MSG
+            else:
+                after = await _call_emit(s, trace, emit, "view_cart")
+                async for ev in flush_events():
+                    yield ev
+                if isinstance(after, dict) and after.get("items"):
+                    blocked = [i for i in after["items"] if breaks(i, avoid, diet)]
+                    if blocked:
+                        for i in blocked:
+                            await _call_emit(s, trace, emit, "add_to_cart", dish_id=i["dish_id"], quantity=0, set_quantity=True)
+                        async for ev in flush_events():
+                            yield ev
+                        names = ", ".join(i["name"] for i in blocked)
+                        reply = f"I removed {names}: it breaks a diet or allergy limit you gave me."
+                    elif not is_cart_view and (force_preview or after != before or (pending and not state.get("pending_replace"))):
+                        p = await _call_emit(s, trace, emit, "preview_order")
+                        async for ev in flush_events():
+                            yield ev
+                        if isinstance(p, dict) and "error" in p:
+                            reply = _explain_tool_error("preview_order", p["error"])
+                        else:
+                            state["pending"] = p
+                            reply = show(p, budget_limit=chat_budget)  # Preview text always comes from code, never the model
+                    elif _CART_EMPTY_CLAIM_RE.search(reply or ""):
+                        reply = _format_cart_truth(after)
+                    else:
+                        did_track = any(t.get("tool") == "track_order" and t.get("ok") for t in trace)
+                        if not did_track and _claims_order_placed(reply or ""):
+                            reply = _ORDER_PLACED_BLOCKED_MSG
+                elif removed_msg:
+                    reply = removed_msg
+                else:
+                    did_track = any(t.get("tool") == "track_order" and t.get("ok") for t in trace)
+                    if not did_track and _claims_order_placed(reply or ""):
+                        reply = _ORDER_PLACED_BLOCKED_MSG
 
     for chunk in _chunk_text(reply):
         yield "token", {"text": chunk}
