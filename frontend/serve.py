@@ -24,7 +24,7 @@ def load_env(path: Path) -> None:
 
 load_env(ROOT / ".env")
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
-PORT = int(os.getenv("FRONTEND_PORT", "3000"))
+PORT = int(os.getenv("PORT") or os.getenv("FRONTEND_PORT", "3000"))
 HOST = os.getenv("FRONTEND_HOST", "127.0.0.1")
 
 

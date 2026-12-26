@@ -14,6 +14,6 @@ USER appuser
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD python -c "import os, urllib.request; port = os.getenv('FRONTEND_PORT', '3000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=3)"
+  CMD python -c "import os, urllib.request; port = os.getenv('PORT') or os.getenv('FRONTEND_PORT', '3000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=3)"
 
 CMD ["python", "serve.py"]

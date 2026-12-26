@@ -31,7 +31,7 @@ def get_engine(url: str | None = None) -> Engine:
                 pool_pre_ping=True,
                 pool_size=5,
                 max_overflow=10,
-                connect_args={"connect_timeout": 5},
+                connect_args={"connect_timeout": 15},
                 future=True,
             )
             _engines[resolved] = engine

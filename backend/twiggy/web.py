@@ -5,6 +5,7 @@ Run (from backend/):
 """
 import asyncio
 import json
+import os
 
 from fastapi import Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,6 +64,16 @@ def _friendly_error_name(exc: BaseException) -> str:
     return type(cur).__name__
 
 
+def _mcp_url(request: Request) -> str:
+    explicit = os.getenv("MCP_URL", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    port = os.getenv("PORT", "").strip()
+    if port:
+        return f"http://127.0.0.1:{port}/mcp"
+    return str(request.base_url).rstrip("/") + "/mcp"
+
+
 @app.post("/api/chat", response_model=S.ChatResponse, tags=["Genie AI"])
 async def genie(m: S.ChatRequest, request: Request, authorization: str = Header("")):
     u = user(authorization)
@@ -70,7 +81,7 @@ async def genie(m: S.ChatRequest, request: Request, authorization: str = Header(
     s["history"].append({"role": "user", "content": m.message})
     mode = planner_mode()
     try:
-        mcp_url = str(request.base_url).rstrip("/") + "/mcp"
+        mcp_url = _mcp_url(request)
         reply, trace = await chat(mcp_url, authorization.removeprefix("Bearer ").strip(), s["history"], s["state"])
     except Exception as e:
         reply, trace = f"Genie could not reply ({_friendly_error_name(e)}). Try again.", []
@@ -84,7 +95,7 @@ async def genie_stream(m: S.ChatRequest, request: Request, authorization: str = 
     raw_token = authorization.removeprefix("Bearer ").strip()
     s = sessions.setdefault(u["id"], {"history": [], "state": {}})
     s["history"].append({"role": "user", "content": m.message})
-    mcp_url = str(request.base_url).rstrip("/") + "/mcp"
+    mcp_url = _mcp_url(request)
 
     async def event_source():
         final_reply = ""
