@@ -388,6 +388,11 @@ _TRACK_NO_ID_RE = re.compile(
     re.I,
 )
 
+_CANCEL_NO_ID_RE = re.compile(
+    r"^\s*(?:please\s+)?cancel\s+(?:my|an|the)?\s*order\s*[.?!]*\s*$",
+    re.I,
+)
+
 
 def _parse_order_id(text: str) -> tuple[int | None, str]:
     """Extract numeric order ID and human-readable label from inputs like 'ORD-99999', '#12', or '12'."""
@@ -1413,6 +1418,11 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                 state["pending"] = pending
             state["awaiting_order_id"] = "track"
             reply = "Which order number would you like to track?"
+        elif _CANCEL_NO_ID_RE.match(text):
+            if pending is not None:
+                state["pending"] = pending
+            state["awaiting_order_id"] = "cancel"
+            reply = "Which order number would you like to cancel?"
         elif pending_replace and YES.match(text):
             cur = await _call_emit(s, trace, emit, "view_cart")
             async for ev in flush_events():
