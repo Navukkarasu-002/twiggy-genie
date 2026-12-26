@@ -29,8 +29,9 @@ app.add_middleware(
     allow_origins=get_cors_origins(),
     allow_origin_regex=get_cors_origin_regex(),
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
     allow_headers=["*"],
+    max_age=600,
 )
 
 

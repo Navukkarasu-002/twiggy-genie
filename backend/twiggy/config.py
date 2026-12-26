@@ -70,7 +70,12 @@ def get_cors_origins() -> list[str]:
         "CORS_ORIGINS",
         "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173",
     )
-    return [o.strip() for o in raw.split(",") if o.strip()]
+    cleaned: list[str] = []
+    for entry in raw.split(","):
+        origin = entry.strip().strip("\"'").strip().rstrip("/")
+        if origin and origin != "*" and origin not in cleaned:
+            cleaned.append(origin)
+    return cleaned
 
 
 def get_cors_origin_regex() -> str | None:
