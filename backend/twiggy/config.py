@@ -78,6 +78,18 @@ def get_cors_origin_regex() -> str | None:
     return val or None
 
 
+def get_approval_url() -> str:
+    """Return the human-approval page URL, preferring APPROVAL_URL then a deployed HTTPS CORS origin."""
+    explicit = os.getenv("APPROVAL_URL", "").strip()
+    if explicit:
+        return explicit
+    for origin in get_cors_origins():
+        low = origin.lower()
+        if low.startswith("https://") and "localhost" not in low and "127.0.0.1" not in low:
+            return origin.rstrip("/") + "/approve.html"
+    return "http://localhost:3000/approve.html"
+
+
 def get_sim_step_seconds() -> float:
     try:
         val = float(os.getenv("SIM_STEP_SECONDS", "20"))

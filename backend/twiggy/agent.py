@@ -12,7 +12,7 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
-from .config import llm_configured
+from .config import get_approval_url, llm_configured
 
 logger = logging.getLogger(__name__)
 
@@ -317,14 +317,30 @@ _NEGATED_ORDER_CLAUSE_RE = re.compile(
     re.I,
 )
 
+_SEARCH_VERB_RE = re.compile(
+    r"\b(?:find|show|list|browse|search|recommend|suggest|looking\s+for|just\s+search|only\s+search"
+    r"|what(?:'s|\s+is|\s+are)?\s+(?:good|available|open|there))\b",
+    re.I,
+)
+
 _RESTAURANT_SEARCH_ONLY_RE = re.compile(
-    r"\b(?:find|show|list|browse|search|recommend|suggest|looking for|any)\b.*\b(?:restaurants?|places?|spots?|cafes?|eateries?)\b"
-    r"|\b(?:restaurants?|places?|spots?)\b.*\b(?:in|near|around)\b",
+    r"\b(?:restaurants?|places?|spots?|cafes?|eateries?)\b",
     re.I,
 )
 
 _ORDER_ACTION_RE = re.compile(
-    r"\b(?:order|add|buy|get me|give me|put|i want|i'll have|send me|checkout|place)\b",
+    r"\b(?:order|add|buy|get me|give me|put|i want|i'll have|send me|checkout|place|swap|switch|replace|make it)\b",
+    re.I,
+)
+
+_DESCRIPTIVE_SEARCH_RE = re.compile(
+    r"\bfood\b.*\b(?:under|below|within|spicy|mild|max|₹|min(?:ute)?s?)\b"
+    r"|\b(?:spicy|mild)\b.*\bfood\b",
+    re.I,
+)
+
+_PROFILE_DECLARATION_RE = re.compile(
+    r"\b(?:allergic\s+to|allerg(?:y|ies)|gluten[- ]free|dairy[- ]free|peanut[- ]free|nut[- ]free|without\s+(?:dairy|nuts?|peanuts?|gluten|soy|egg|shellfish))\b",
     re.I,
 )
 
@@ -341,12 +357,20 @@ def _has_no_cart_mutation(text: str) -> bool:
 
 
 def _is_restaurant_search_only(text: str) -> bool:
-    """Return True when the user asks only to browse/find restaurants without ordering."""
+    """Return True when the user asks to search/browse restaurants or food without ordering/adding."""
     t = (text or "").strip()
     if not t or _CART_CLEAR_RE.search(t) or _CART_VIEW_RE.match(t):
         return False
+    if _has_no_cart_mutation(t):
+        return True
     cleaned = _NEGATED_ORDER_CLAUSE_RE.sub(" ", t)
-    return bool(_RESTAURANT_SEARCH_ONLY_RE.search(cleaned) and not _ORDER_ACTION_RE.search(cleaned))
+    if _ORDER_ACTION_RE.search(cleaned):
+        return False
+    if _SEARCH_VERB_RE.search(cleaned) or _RESTAURANT_SEARCH_ONLY_RE.search(cleaned):
+        return True
+    if _DESCRIPTIVE_SEARCH_RE.search(cleaned) and not _PROFILE_DECLARATION_RE.search(cleaned):
+        return True
+    return False
 
 
 def _parse_ordinal_remove(text: str) -> int | None:
@@ -507,8 +531,9 @@ SYSTEM = (
     "When a food request gives enough to choose (dish, cuisine, meal, diet, or price), pick the best safe "
     "match and call add_to_cart (with the requested quantity, default 1) so the app can run preview_order "
     "and ask the user for yes — do not stop after only listing options. "
-    "If the user only asks to find, show, list, or browse restaurants (without asking to order or add a dish), "
-    "call only search_restaurants and list the matching restaurants — do NOT call add_to_cart. "
+    "If the user only asks to find, show, list, search, recommend, or browse restaurants or food "
+    "(without explicitly asking to order or add a dish), call only search_restaurants and list the matches — "
+    "do NOT call add_to_cart or modify the cart. "
     "If the user asks to clear or empty their cart, remove all items via add_to_cart with quantity=0 and set_quantity=true. "
     "Never pass meal words (breakfast, lunch, dinner, snack, meal, food) as the dish argument in search_restaurants. "
     "For desserts, search with real dessert names like 'jamun rasmalai brownie custard chikki' (not 'dessert'). "
@@ -807,7 +832,7 @@ async def rules(
     foods = (
         "biryani paneer chicken dosa idli vada paratha prawn fish mutton egg "
         "fried noodles rice thali salad khichdi chaat curry crab manchurian "
-        "dal roll upma puri dabeli chole bhature pav bhaji"
+        "dal roll upma puri dabeli chole bhature pav bhaji pizza burger pasta sandwich"
     ).split()
     negated = {
         m.group(1)
@@ -837,7 +862,7 @@ async def rules(
         args["cuisine"] = prev["cuisine"]
     is_search_only = _is_restaurant_search_only(t)
     no_cart_mutation = _has_no_cart_mutation(t)
-    if is_search_only and re.search(r"(?<!non[ -])\b(?:vegetarian|veg)\b", t):
+    if re.search(r"(?<!non[ -])\b(?:vegetarian|veg)\b", _NEGATED_ORDER_CLAUSE_RE.sub(" ", t)):
         args["veg_only"] = True
     if not (is_search_only or is_swap or args or re.search(r"lunch|dinner|breakfast|jain|veg|gluten", t)):
         return "What are you in the mood for: a dish, a cuisine or a budget?"
@@ -872,12 +897,17 @@ async def rules(
         if _fits_limits(d)
     ]
     if is_search_only or no_cart_mutation:
-        if not safe_pairs:
-            return "I found no open restaurants matching your diet, allergy, and filter limits. Nothing was added to your cart."
+        display_pairs = (
+            [(r, d) for r, d in safe_pairs if _dish_matches(d["name"], picked, any_of=is_category)]
+            if picked
+            else safe_pairs
+        )
+        if not display_pairs:
+            return "I found no open restaurants or dishes matching your diet, allergy, and filter limits. Nothing was added to your cart."
         shown_rests: list[str] = []
         last_dishes: list[dict] = []
         by_rest: dict[str, tuple[dict, list[dict]]] = {}
-        for r, d in safe_pairs:
+        for r, d in display_pairs:
             by_rest.setdefault(r["id"], (r, []))[1].append(d)
         for r, ds in list(by_rest.values())[:5]:
             sample = ", ".join(f"{d['name']} (₹{d['price']})" for d in ds[:2])
@@ -887,7 +917,7 @@ async def rules(
         if state is not None and last_dishes:
             state["last_dishes"] = last_dishes[:8]
         return (
-            "Here are matching open restaurants (nothing was added to your cart):\n"
+            "Here are matching open restaurants and dishes (nothing was added to your cart):\n"
             + "\n".join(shown_rests)
             + "\nTell me a dish name or say 'add the first one' if you'd like to order."
         )
@@ -1371,7 +1401,7 @@ async def chat_stream(url: str, token: str, history: list, state: dict):
                 if isinstance(o, dict) and "error" in o:
                     if "approval" in o["error"].lower():
                         state["pending"] = pending  # keep it so "yes" works after approving
-                        approval_url = os.getenv("APPROVAL_URL", "http://localhost:3000/approve.html").strip()
+                        approval_url = get_approval_url()
                         reply = (
                             f"Please approve this order on the approval page ({approval_url}), "
                             "then type yes again."

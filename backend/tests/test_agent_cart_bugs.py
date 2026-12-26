@@ -343,3 +343,129 @@ def test_llm_mode_search_with_do_not_add_blocks_add_to_cart_tool(monkeypatch):
     assert "add_to_cart" not in [t["tool"] for t in trace]
     assert "preview_order" not in [t["tool"] for t in trace]
     assert "vegetarian restaurants" in reply.lower()
+
+
+@pytest.mark.parametrize(
+    "prompt,expected_subset",
+    [
+        ("spicy vegetarian food under ₹300", {"veg_only": True, "max_price": 300, "min_spice": 4}),
+        ("Show me biryani", {"dish": "biryani"}),
+        ("Find food delivered within 30 minutes", {"max_eta": 30}),
+        ("Search for vegetarian pizza under ₹250", {"veg_only": True, "dish": "pizza", "max_price": 250}),
+        ("Do not add anything to my cart. Just search.", {}),
+    ],
+)
+def test_search_only_food_prompts_never_add_preview_or_place(monkeypatch, prompt, expected_subset):
+    catalog = [
+        {
+            "id": "R20",
+            "name": "Spicy Leaf",
+            "cuisine": "South Indian",
+            "rating": 4.5,
+            "dishes": [
+                {"id": "D0437", "name": "Spicy Veg Biryani", "veg_type": "veg", "jain_friendly": False, "allergens": [], "price": 240, "spice_level": 4, "eta_minutes": 25},
+                {"id": "D0438", "name": "Veg Pizza", "veg_type": "veg", "jain_friendly": False, "allergens": ["dairy"], "price": 220, "spice_level": 2, "eta_minutes": 20},
+                {"id": "D0439", "name": "Chicken Biryani", "veg_type": "nonveg", "jain_friendly": False, "allergens": [], "price": 280, "spice_level": 4, "eta_minutes": 28},
+            ],
+        }
+    ]
+    cart = {"items": [], "total": 0}
+    fake, calls = _make_fake_session(cart, catalog)
+
+    @asynccontextmanager
+    async def fake_session(_url, _token):
+        yield fake
+
+    monkeypatch.setattr(agent, "session", fake_session)
+    monkeypatch.setattr(agent, "llm_configured", lambda: False)
+
+    state = {}
+    reply, trace = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": prompt}], state))
+    tool_names = [t["tool"] for t in trace]
+    assert "search_restaurants" in tool_names
+    assert "add_to_cart" not in tool_names
+    assert "preview_order" not in tool_names
+    assert "place_order" not in tool_names
+    assert cart["items"] == []
+    assert "pending" not in state
+    assert "order_id" not in state
+    search_args = next(args for name, args in calls if name == "search_restaurants")
+    for k, v in expected_subset.items():
+        assert search_args.get(k) == v, f"{prompt!r}: expected {k}={v!r}, got {search_args!r}"
+    if "pizza" in prompt.lower():
+        assert "Spicy Veg Biryani" not in reply
+
+
+def test_explicit_add_after_search_and_approval_url_in_production(monkeypatch):
+    from twiggy.config import get_approval_url
+
+    catalog = [
+        {
+            "id": "R20",
+            "name": "Spicy Leaf",
+            "cuisine": "South Indian",
+            "rating": 4.5,
+            "dishes": [
+                {"id": "D0437", "name": "Spicy Veg Biryani", "veg_type": "veg", "jain_friendly": False, "allergens": [], "price": 240, "spice_level": 4, "eta_minutes": 25},
+            ],
+        }
+    ]
+    cart = {"items": [], "total": 0}
+    preview_calls = 0
+    place_calls = 0
+
+    class FlowSession:
+        async def call_tool(self, tool, args):
+            nonlocal preview_calls, place_calls
+            if tool == "view_cart":
+                return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": cart["total"]}, content=[])
+            if tool == "search_restaurants":
+                return SimpleNamespace(isError=False, structuredContent=catalog, content=[])
+            if tool == "add_to_cart":
+                cart["items"] = [{"dish_id": "D0437", "name": "Spicy Veg Biryani", "restaurant": "Spicy Leaf", "quantity": 1, "price": 240, "line_total": 240, "allergens": [], "veg_type": "veg", "jain_friendly": False}]
+                cart["total"] = 240
+                return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": 240}, content=[])
+            if tool == "preview_order":
+                preview_calls += 1
+                return SimpleNamespace(isError=False, structuredContent={"items": [dict(i) for i in cart["items"]], "total": 240, "over_budget": False, "needs_large_confirmation": False, "confirmation_id": "cid-prod"}, content=[])
+            if tool == "place_order":
+                place_calls += 1
+                return SimpleNamespace(isError=True, content=[SimpleNamespace(text="waiting for your approval: open approve page")])
+            raise AssertionError(f"Unexpected tool: {tool}")
+
+    @asynccontextmanager
+    async def fake_session(_url, _token):
+        yield FlowSession()
+
+    monkeypatch.setattr(agent, "session", fake_session)
+    monkeypatch.setattr(agent, "llm_configured", lambda: False)
+    # Test production APPROVAL_URL derivation when APPROVAL_URL is unset
+    monkeypatch.delenv("APPROVAL_URL", raising=False)
+    monkeypatch.setenv("CORS_ORIGINS", "https://twiggy-genie-frontend-sjru.onrender.com")
+    assert get_approval_url() == "https://twiggy-genie-frontend-sjru.onrender.com/approve.html"
+
+    # Search does NOT add
+    state = {}
+    asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "spicy vegetarian food under ₹300"}], state))
+    assert cart["items"] == [] and preview_calls == 0
+
+    # Explicit add DOES add and preview
+    r_add, _ = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "add the first one"}], state))
+    assert cart["items"][0]["dish_id"] == "D0437"
+    assert preview_calls == 1
+    assert "yes" in r_add.lower()
+
+    # Saying yes triggers approval requirement with PRODUCTION URL (never localhost)
+    r_yes, _ = asyncio.run(agent.chat("http://test/mcp", "tok", [{"role": "user", "content": "yes"}], state))
+    assert place_calls == 1
+    assert "https://twiggy-genie-frontend-sjru.onrender.com/approve.html" in r_yes
+    assert "localhost:3000" not in r_yes
+    assert state["pending"]["confirmation_id"] == "cid-prod"
+
+    # Explicit APPROVAL_URL still wins when set
+    monkeypatch.setenv("APPROVAL_URL", "https://custom.example.com/approve.html")
+    assert get_approval_url() == "https://custom.example.com/approve.html"
+    # Local fallback when neither APPROVAL_URL nor HTTPS CORS_ORIGINS is set
+    monkeypatch.delenv("APPROVAL_URL", raising=False)
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:3000")
+    assert get_approval_url() == "http://localhost:3000/approve.html"
